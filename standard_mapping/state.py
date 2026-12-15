@@ -49,6 +49,7 @@ class FieldToMap(TypedDict):
     selected_std_id: str       # 选中标准编号
     selected_std_name: str     # 选中标准名称
     llm_reason: str            # LLM 判断过程
+    is_indicator: NotRequired[bool]  # 数值类指标筛选结果；True=另行处理，不参与字典落标
 
 
 class MappingGraphState(TypedDict):

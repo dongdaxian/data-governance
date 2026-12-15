@@ -38,6 +38,7 @@ from config import (
 from common.vector_store import get_client, ensure_loaded, translate_milvus_error
 from common.exceptions import NonRetryableError
 from common.llm_client import build_row_result_map
+from common.llm_batch import raise_if_abort
 from common.dictionary_store import _load as _load_dict_df
 
 _logger = logging.getLogger(__name__)
@@ -219,7 +220,10 @@ def select_result_node(state: EnumMappingGraphState) -> dict:
             try:
                 results = select_standard(llm, rows_to_select, log_module="enum_standard_mapping")
             except Exception as e:
-                # LLM 失败兜底：相关行标记失败，保留候选明细供人工处理
+                raise_if_abort(e)   # 熔断必须上抛，不能写成"逐行 LLM判断失败"
+                # 非熔断异常的兜底：相关行标记失败，保留候选明细供人工处理。
+                # 注：接入 run_batches 后正常不会走到这里（批次失败已在内部降级），
+                # 保留此分支用于兜住 get_llm 建客户端失败等非批次异常。
                 pending = {r["row_index"] for r in rows_to_select}
                 for row in chunk:
                     if row["index"] in pending:
@@ -230,7 +234,7 @@ def select_result_node(state: EnumMappingGraphState) -> dict:
                 # 增量写盘（保留已处理的直接判定行）
                 write_excel(
                     state["output_file"],
-                    rows,
+                    chunk,
                     state["input_file"],
                     include_candidates=include_candidates,
                     append=chunk_start > 0,
@@ -263,7 +267,7 @@ def select_result_node(state: EnumMappingGraphState) -> dict:
         # 每完成一组即增量写盘（首组新建文件，后续组追加填充）
         write_excel(
             state["output_file"],
-            rows,
+            chunk,
             state["input_file"],
             include_candidates=include_candidates,
             append=chunk_start > 0,

@@ -27,6 +27,7 @@ from standard_maintenance.llm import (
     merge_definitions,
 )
 from common.llm_client import get_llm, build_row_result_map, append_module_log
+from common.llm_batch import raise_if_abort
 
 
 # ============================================================
@@ -63,6 +64,7 @@ def normalize_node(state: MaintenanceGraphState) -> dict:
             "business_meaning": r["business_meaning"],
         } for r in rows])
     except Exception as e:
+        raise_if_abort(e)   # 熔断必须上抛，不能被当成"全部回退原值"
         print(f"  [WARNING] 字段名规范化 LLM 调用失败，全部使用原始字段名: {e}")
         for r in rows:
             r["normalized_name"] = r["field_name"]
@@ -115,6 +117,7 @@ def generate_node(state: MaintenanceGraphState) -> dict:
             "business_meaning": r["business_meaning"],
         } for r in rows])
     except Exception as e:
+        raise_if_abort(e)   # 熔断必须上抛，不能被当成"全部需人工复核"
         print(f"  [WARNING] 业务定义生成 LLM 调用失败，全部标记需人工复核: {e}")
         for r in rows:
             r["generated_definition"] = ""
@@ -171,6 +174,7 @@ def merge_node(state: MaintenanceGraphState) -> dict:
             "original_definition": r["business_meaning"],
         } for r in targets])
     except Exception as e:
+        raise_if_abort(e)   # 熔断必须上抛，不能被当成"全部需人工复核"
         print(f"  [WARNING] 业务定义整合 LLM 调用失败，全部标记需人工复核: {e}")
         for r in targets:
             r["final_definition"] = ""

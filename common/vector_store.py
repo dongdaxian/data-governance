@@ -436,7 +436,11 @@ def ensure_loaded(client, collection_name=None):
 
 
 def insert_standards(client, records, collection_name=None, batch_size=500):
-    """批量写入字典标准到 Milvus（带重试）。"""
+    """批量写入字典标准到 Milvus（带重试）。
+
+    要求 records 已含全部字段（含向量）；向量全量驻留内存，
+    仅适用于小规模数据或自检脚本，全量建库请使用 insert_with_embeddings。
+    """
 
     collection_name = collection_name or MILVUS_COLLECTION
 
@@ -457,6 +461,111 @@ def insert_standards(client, records, collection_name=None, batch_size=500):
         _logger.info("写入进度: %d/%d", done, total)
 
     _logger.info("写入完成，共 %d 条", total)
+
+
+# 建库分批流水线默认批大小：向量按批驻留（embed -> 组装 -> 写入 -> 释放），
+# 峰值内存与全量条数无关；数万条规模的全量建库必须走此路径，禁止全量一把梭
+BUILD_INSERT_BATCH = 800
+
+
+def insert_with_embeddings(
+    client,
+    records,
+    collection_name=None,
+    embed_fields=None,
+    batch_size=None,
+    write=True,
+    write_mode="upsert",
+    dedupe=False,
+    flush=True,
+):
+    """分批流水线建库：逐批「向量化 -> 组装 -> 写入 -> 释放」。
+
+    与「全量 embed 后整批写入」产出完全一致（同 schema、同模型、同清洗数据），
+    仅把向量驻留窗口从全量缩小到单批，内存峰值 O(batch) 与总条数无关。
+
+    批内通过浅拷贝 {**r} 组装写入结构，向量写进批内副本而非 records 本身，
+    保证 records 全程只驻留标量字段。
+
+    Args:
+        client: Milvus 客户端
+        records: 待写入记录（list[dict]，须含 embed_fields 中的全部文本字段）
+        collection_name: 目标集合
+        embed_fields: [(文本字段, 向量字段), ...] 向量化路由，如标准库
+            [("name_text", "name_dense"), ("meaning_text", "meaning_dense")]、
+            码值库 [("value_text", "value_dense")]
+        batch_size: 分批大小，默认 BUILD_INSERT_BATCH
+        write: False 时仅向量化不写入（--dry-run 验证模型链路用）
+        write_mode: "upsert"（记录自带主键，幂等覆盖，标准库）或
+            "insert"（auto_id 主键，码值库）
+        dedupe: True 时批内按文本去重后再向量化（码值文本全局重复率高，
+            仅支持单路 embed_fields）
+        flush: 写入完成后是否 flush 落盘。milvus-lite 本地模式下集合元数据与
+            数据只在 flush 时持久化，进程退出前不 flush 会整体丢失；远程
+            Milvus 由服务端自动持久化，无此要求
+
+    Returns:
+        实际处理的记录总数
+    """
+    if not embed_fields:
+        raise ValueError("insert_with_embeddings 需要 embed_fields 声明向量化路由")
+    if dedupe and len(embed_fields) != 1:
+        raise ValueError("dedupe 批内去重仅支持单路 embed_fields")
+
+    collection_name = collection_name or MILVUS_COLLECTION
+    batch_size = batch_size or BUILD_INSERT_BATCH
+    total = len(records)
+    done_count = 0
+
+    for i in range(0, total, batch_size):
+        batch = records[i : i + batch_size]
+        t0 = time.time()
+
+        data = [{**r} for r in batch]
+        for text_field, vec_field in embed_fields:
+            texts = [r[text_field] for r in batch]
+            if dedupe:
+                uniq_texts = list(dict.fromkeys(texts))
+                uniq_vecs = embed_texts(uniq_texts, is_query=False)
+                vec_map = dict(zip(uniq_texts, uniq_vecs))
+                vecs = [vec_map[t] for t in texts]
+                del uniq_texts, uniq_vecs, vec_map
+            else:
+                vecs = embed_texts(texts, is_query=False)
+            for d, v in zip(data, vecs):
+                d[vec_field] = v
+            del texts, vecs
+
+        if write:
+            if write_mode == "upsert":
+
+                @with_retry
+                def _write():
+                    client.upsert(collection_name=collection_name, data=data)
+
+            elif write_mode == "insert":
+
+                @with_retry
+                def _write():
+                    client.insert(collection_name=collection_name, data=data)
+
+            else:
+                raise ValueError(f"不支持的 write_mode: {write_mode}")
+            _write()
+
+        done_count += len(data)
+        print(
+            f"  流水线进度: {done_count}/{total}（本批 {len(data)} 条，"
+            f"向量化 {time.time() - t0:.1f}s）"
+        )
+
+        del batch, data
+
+    # milvus-lite 本地模式：不 flush 则集合元数据与数据不会落盘（进程退出即丢失）
+    if write and flush:
+        client.flush(collection_name)
+
+    return done_count
 
 
 # ============================================================

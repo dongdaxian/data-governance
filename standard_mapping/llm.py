@@ -1,6 +1,8 @@
 """落标处理 -- 模块专用 LLM 调用。
 
 包含标准选择的 LLM 调用逻辑。
+批次调度（切批、补跑、熔断）统一由 common/llm_batch.py 承担：本模块按
+concurrency=1 调用，执行模型与原串行循环一致。
 """
 
 import json
@@ -10,7 +12,8 @@ from config import STANDARD_MAPPING_BATCH_SIZE as BATCH_SIZE
 
 from langchain_openai import ChatOpenAI
 
-from common.llm_client import get_llm, call_with_retry, chunked
+from common.llm_client import get_llm, call_with_retry
+from common.llm_batch import run_batches
 from standard_mapping.state import (
     StandardSelectionResult,
     FieldNameRewriteResult,
@@ -100,19 +103,22 @@ def select_standard(
         groups[r.get("field_type") or ""].append(r)
 
     for field_type, group_rows in groups.items():
-        total = len(group_rows)
-        for i, batch in enumerate(chunked(group_rows, BATCH_SIZE)):
-            print(f"  [标准选择] 类型[{field_type or '未知'}] 批次 {i + 1}/"
-                  f"{(total + BATCH_SIZE - 1) // BATCH_SIZE}，处理 {len(batch)} 行...")
-            result = select_standard_batch(llm, batch, field_type, log_module=log_module)
-            for item in result.results:
-                all_results.append({
-                    "row_index": item.row_index,
-                    "selection": item.selection,
-                    "selected_std_id": item.selected_std_id,
-                    "selected_std_name": item.selected_std_name,
-                    "reasoning": item.reasoning,
-                })
+        out = run_batches(
+            lambda _llm, batch, _ft=field_type: select_standard_batch(
+                _llm, batch, _ft, log_module=log_module
+            ),
+            llm, group_rows,
+            label=f"标准选择[{field_type or '未知'}]", batch_size=BATCH_SIZE,
+            concurrency=1, module=log_module,
+        )
+        for item in out.items:
+            all_results.append({
+                "row_index": item.row_index,
+                "selection": item.selection,
+                "selected_std_id": item.selected_std_id,
+                "selected_std_name": item.selected_std_name,
+                "reasoning": item.reasoning,
+            })
 
     return all_results
 
@@ -162,22 +168,17 @@ def rewrite_field_names(
         [{"row_index": 0, "rewritten_field_name": "...",
           "rewritten_business_meaning": "...", "reasoning": "..."}, ...]
     """
-    all_results = []
-    total = len(rows_data)
-
-    for i, batch in enumerate(chunked(rows_data, BATCH_SIZE)):
-        print(f"  [字段名改写] 批次 {i + 1}/{(total + BATCH_SIZE - 1) // BATCH_SIZE}，"
-              f"处理 {len(batch)} 行...")
-        result = rewrite_field_names_batch(llm, batch, log_module=log_module)
-        for item in result.results:
-            all_results.append({
-                "row_index": item.row_index,
-                "rewritten_field_name": item.rewritten_field_name,
-                "rewritten_business_meaning": item.rewritten_business_meaning,
-                "reasoning": item.reasoning,
-            })
-
-    return all_results
+    out = run_batches(
+        rewrite_field_names_batch, llm, rows_data,
+        label="字段名改写", batch_size=BATCH_SIZE,
+        concurrency=1, module=log_module,
+    )
+    return [{
+        "row_index": item.row_index,
+        "rewritten_field_name": item.rewritten_field_name,
+        "rewritten_business_meaning": item.rewritten_business_meaning,
+        "reasoning": item.reasoning,
+    } for item in out.items]
 
 
 # ============================================================
@@ -225,22 +226,17 @@ def rewrite_datetime_field_names(
         [{"row_index": 0, "rewritten_field_name": "...",
           "rewritten_business_meaning": "...", "reasoning": "..."}, ...]
     """
-    all_results = []
-    total = len(rows_data)
-
-    for i, batch in enumerate(chunked(rows_data, BATCH_SIZE)):
-        print(f"  [日期时间字段名改写] 批次 {i + 1}/{(total + BATCH_SIZE - 1) // BATCH_SIZE}，"
-              f"处理 {len(batch)} 行...")
-        result = rewrite_datetime_field_names_batch(llm, batch, log_module=log_module)
-        for item in result.results:
-            all_results.append({
-                "row_index": item.row_index,
-                "rewritten_field_name": item.rewritten_field_name,
-                "rewritten_business_meaning": item.rewritten_business_meaning,
-                "reasoning": item.reasoning,
-            })
-
-    return all_results
+    out = run_batches(
+        rewrite_datetime_field_names_batch, llm, rows_data,
+        label="日期时间字段名改写", batch_size=BATCH_SIZE,
+        concurrency=1, module=log_module,
+    )
+    return [{
+        "row_index": item.row_index,
+        "rewritten_field_name": item.rewritten_field_name,
+        "rewritten_business_meaning": item.rewritten_business_meaning,
+        "reasoning": item.reasoning,
+    } for item in out.items]
 
 
 # ============================================================
@@ -285,18 +281,13 @@ def classify_numeric_fields(
     Returns:
         [{"row_index": 0, "is_indicator": True, "reasoning": "..."}, ...]
     """
-    all_results = []
-    total = len(rows_data)
-
-    for i, batch in enumerate(chunked(rows_data, BATCH_SIZE)):
-        print(f"  [数值类指标筛选] 批次 {i + 1}/{(total + BATCH_SIZE - 1) // BATCH_SIZE}，"
-              f"处理 {len(batch)} 行...")
-        result = classify_numeric_fields_batch(llm, batch, log_module=log_module)
-        for item in result.results:
-            all_results.append({
-                "row_index": item.row_index,
-                "is_indicator": item.is_indicator,
-                "reasoning": item.reasoning,
-            })
-
-    return all_results
+    out = run_batches(
+        classify_numeric_fields_batch, llm, rows_data,
+        label="数值类指标筛选", batch_size=BATCH_SIZE,
+        concurrency=1, module=log_module,
+    )
+    return [{
+        "row_index": item.row_index,
+        "is_indicator": item.is_indicator,
+        "reasoning": item.reasoning,
+    } for item in out.items]

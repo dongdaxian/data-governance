@@ -56,10 +56,13 @@ RE_AC_FIX = re.compile(r"^ac!\((\d+)\)$")
 RE_AC_VAR_NOLIMIT = re.compile(r"^ac\.\.\(\)$")
 
 # 日期时间类
+# TIME / TIMESTAMP 允许带小数秒精度写法（如 TIME(6)、TIMESTAMP(6)），
+# 精度位不参与校验，解析结果与不带精度时是同一个模式键，因此白名单、
+# 字符类别和长度规则全部自动继承，无需另加分支。
 RE_DATE = re.compile(r"^DATE$", re.IGNORECASE)
-RE_TIME = re.compile(r"^TIME$", re.IGNORECASE)
+RE_TIME = re.compile(r"^TIME\s*(?:\(\s*6\s*\))?$", re.IGNORECASE)
 RE_DATETIME = re.compile(r"^DATETIME$", re.IGNORECASE)
-RE_TIMESTAMP = re.compile(r"^TIMESTAMP$", re.IGNORECASE)
+RE_TIMESTAMP = re.compile(r"^TIMESTAMP\s*(?:\(\s*6\s*\))?$", re.IGNORECASE)
 
 # 字符检测正则
 RE_CHINESE = re.compile(r"[\u4e00-\u9fff]")
@@ -114,8 +117,37 @@ DOMAIN_CHAR_CLASS = {
     "datetime": "datetime", "timestamp": "timestamp",
 }
 
-# 数据示例中的无效占位符（跳过检查）
-INVALID_EXAMPLE_PLACEHOLDERS = {"无", "暂无", "无示例", "N/A", "n/a", "NA", "na"}
+# 数据示例中表示"未提供有效取值"的文本：命中即视为没有示例，跳过示例校验。
+# 比对方式为去首尾空白 + 忽略字母大小写后完全相等，不做包含匹配——否则
+# "源系统反馈暂无样例数据"这类说明性文字会被误伤，而它们应由语义检查判断。
+# 全星号串（掩码、占位标记）由 _RE_ALL_ASTERISKS 单独覆盖，长度无法穷举。
+INVALID_EXAMPLE_PLACEHOLDERS = (
+    "无", "暂无", "暂无数据", "参考测试数据", "测试数据", "无示例", "示例文本",
+    "业务未提供", "未提供", "无数据",
+    "N/A", "NA", "(null)", "null", "[NULL]",
+    "空", "待补充", "TBD",
+    "-", "－", "/", "／", "'", "＇",
+)
+
+# 比对用的规范化集合（忽略大小写）。**不对外暴露**：直接判断成员会漏掉大小写变体，
+# 一律走 is_placeholder_example()。
+_NORMALIZED_PLACEHOLDERS = frozenset(text.casefold() for text in INVALID_EXAMPLE_PLACEHOLDERS)
+
+_RE_ALL_ASTERISKS = re.compile(r"^\*+$")
+
+
+def is_placeholder_example(value) -> bool:
+    """判断数据示例是否为占位文本（未提供有效取值）。
+
+    去首尾空白并忽略字母大小写后完全相等即命中；全星号串同样命中。
+    空值返回 False，由调用方自行处理"未填写"的情形。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if _RE_ALL_ASTERISKS.match(text):
+        return True
+    return text.casefold() in _NORMALIZED_PLACEHOLDERS
 
 # 日期时间类允许的分隔符（strip 后校验纯数字位数）
 _DATE_SEPARATORS = ("-", ":", "/", " ", "T")
@@ -323,7 +355,7 @@ def check_data_example(domain_type, data_example):
     # 直接使用完整数据示例进行校验
     example = str(data_example).strip()
 
-    if not example or example in INVALID_EXAMPLE_PLACEHOLDERS:
+    if not example or is_placeholder_example(example):
         return True, ""
 
     # 字符类别检查

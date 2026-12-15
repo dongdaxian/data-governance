@@ -2,6 +2,7 @@
 """标准维护 -- 模块专用 LLM 调用。
 
 字段名规范化 / 业务定义生成 / 业务定义整合三个批量调用。
+批次调度（切批、补跑、熔断）统一由 common/llm_batch.py 承担（concurrency=1）。
 """
 
 import json
@@ -10,7 +11,8 @@ from config import STANDARD_MAPPING_BATCH_SIZE as BATCH_SIZE
 
 from langchain_openai import ChatOpenAI
 
-from common.llm_client import call_with_retry, chunked
+from common.llm_client import call_with_retry
+from common.llm_batch import run_batches
 from standard_maintenance.state import (
     NameNormalizeResult,
     DefinitionGenerateResult,
@@ -61,22 +63,17 @@ def normalize_field_names(
         [{"row_index": 0, "normalized_name": "...", "changed": True,
           "reasoning": "..."}, ...]
     """
-    all_results = []
-    total = len(rows_data)
-
-    for i, batch in enumerate(chunked(rows_data, BATCH_SIZE)):
-        print(f"  [字段名规范化] 批次 {i + 1}/{(total + BATCH_SIZE - 1) // BATCH_SIZE}，"
-              f"处理 {len(batch)} 行...")
-        result = normalize_field_names_batch(llm, batch)
-        for item in result.results:
-            all_results.append({
-                "row_index": item.row_index,
-                "normalized_name": item.normalized_name,
-                "changed": item.changed,
-                "reasoning": item.reasoning,
-            })
-
-    return all_results
+    out = run_batches(
+        normalize_field_names_batch, llm, rows_data,
+        label="字段名规范化", batch_size=BATCH_SIZE,
+        concurrency=1, module=LOG_MODULE,
+    )
+    return [{
+        "row_index": item.row_index,
+        "normalized_name": item.normalized_name,
+        "changed": item.changed,
+        "reasoning": item.reasoning,
+    } for item in out.items]
 
 
 # ============================================================
@@ -114,21 +111,16 @@ def generate_definitions(
     Returns:
         [{"row_index": 0, "definition": "...", "reasoning": "..."}, ...]
     """
-    all_results = []
-    total = len(rows_data)
-
-    for i, batch in enumerate(chunked(rows_data, BATCH_SIZE)):
-        print(f"  [业务定义生成] 批次 {i + 1}/{(total + BATCH_SIZE - 1) // BATCH_SIZE}，"
-              f"处理 {len(batch)} 行...")
-        result = generate_definitions_batch(llm, batch)
-        for item in result.results:
-            all_results.append({
-                "row_index": item.row_index,
-                "definition": item.definition,
-                "reasoning": item.reasoning,
-            })
-
-    return all_results
+    out = run_batches(
+        generate_definitions_batch, llm, rows_data,
+        label="业务定义生成", batch_size=BATCH_SIZE,
+        concurrency=1, module=LOG_MODULE,
+    )
+    return [{
+        "row_index": item.row_index,
+        "definition": item.definition,
+        "reasoning": item.reasoning,
+    } for item in out.items]
 
 
 # ============================================================
@@ -167,19 +159,14 @@ def merge_definitions(
         [{"row_index": 0, "final_definition": "...", "merged": True,
           "reasoning": "..."}, ...]
     """
-    all_results = []
-    total = len(rows_data)
-
-    for i, batch in enumerate(chunked(rows_data, BATCH_SIZE)):
-        print(f"  [业务定义整合] 批次 {i + 1}/{(total + BATCH_SIZE - 1) // BATCH_SIZE}，"
-              f"处理 {len(batch)} 行...")
-        result = merge_definitions_batch(llm, batch)
-        for item in result.results:
-            all_results.append({
-                "row_index": item.row_index,
-                "final_definition": item.final_definition,
-                "merged": item.merged,
-                "reasoning": item.reasoning,
-            })
-
-    return all_results
+    out = run_batches(
+        merge_definitions_batch, llm, rows_data,
+        label="业务定义整合", batch_size=BATCH_SIZE,
+        concurrency=1, module=LOG_MODULE,
+    )
+    return [{
+        "row_index": item.row_index,
+        "final_definition": item.final_definition,
+        "merged": item.merged,
+        "reasoning": item.reasoning,
+    } for item in out.items]

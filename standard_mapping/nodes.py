@@ -29,6 +29,7 @@ from common.domain_rules import check_data_example
 from common.vector_store import search as vector_search, translate_milvus_error
 from common.exceptions import NonRetryableError
 from common.llm_client import build_row_result_map, append_module_log
+from common.llm_batch import raise_if_abort
 from config import WRITE_INTERVAL_ROWS
 from common.dictionary_store import (
     get_by_ids as get_standards_by_ids,
@@ -222,6 +223,7 @@ def rewrite_flag_fields(rows: list[FieldToMap]) -> None:
             print(msg)
             append_module_log("standard_mapping", msg + "\n")
     except Exception as e:
+        raise_if_abort(e)   # 熔断必须上抛，不能被当成"全部回退原值"
         print(f"  [WARNING] 字段名改写 LLM 调用失败，全部使用原始字段名/业务定义: {e}")
 
 
@@ -233,7 +235,7 @@ def filter_numeric_indicator_fields(rows: list[FieldToMap]) -> None:
     """对数值类字段做指标/字典筛选（预处理，LLM 判断）。
 
     - 只处理 field_type == "数值类" 的行，用 字段名+业务口径 送 LLM 判定。
-    - 判定为指标的行直接从 rows 剔除（输出结果列留空，与代码枚举类排除一致）。
+    - 判定为指标的行保留在 rows 中，显式标记为需另行处理，不参与后续字典落标。
     - 单行结果缺失/重复：保守保留该行（视为字典），warning 提示。
     - LLM 调用整体失败：warning 后保留全部数值类行，不中断流程。
     """
@@ -249,7 +251,7 @@ def filter_numeric_indicator_fields(rows: list[FieldToMap]) -> None:
         } for r in target])
         result_map, duplicate_indices = build_row_result_map(results)
         reasoning_map = {item["row_index"]: item.get("reasoning", "") for item in results}
-        removed = []
+        indicator_count = 0
         for r in target:
             if r["index"] in duplicate_indices or r["index"] not in result_map:
                 print(f"  [WARNING] 行 {r['index']} 数值类指标筛选结果缺失/重复，保留该行")
@@ -257,17 +259,25 @@ def filter_numeric_indicator_fields(rows: list[FieldToMap]) -> None:
             item = result_map[r["index"]]
             if not item.get("is_indicator"):
                 continue
-            removed.append(r)
-        for r in removed:
-            msg = (f"  行 {r['index']} 数值类字段判定为指标，剔除: '{r['field_name']}' | "
+            indicator_count += 1
+            msg = (f"  行 {r['index']} 数值类字段判定为指标，标记另行处理: '{r['field_name']}' | "
                    f"口径: {r.get('business_caliber', '')[:60]} | "
                    f"reasoning: {reasoning_map.get(r['index'], '')}")
             print(msg)
             append_module_log("standard_mapping", msg + "\n")
-        if removed:
-            rows[:] = [r for r in rows if r not in removed]
-            print(f"  数值类指标筛选: 剔除 {len(removed)} 行指标字段，保留 {len(rows)} 行")
+            r["is_indicator"] = True
+            r["candidates"] = []
+            r["mapping_result"] = "指标类字段，另行处理，需人工确认"
+            r["selected_std_id"] = ""
+            r["selected_std_name"] = ""
+            r["llm_reason"] = (
+                "数值类字段判定为指标，不参与字典落标，需另行处理。"
+                f"判定依据：{reasoning_map.get(r['index'], '')}"
+            )
+        if indicator_count:
+            print(f"  数值类指标筛选: 标记 {indicator_count} 行指标字段，待另行处理")
     except Exception as e:
+        raise_if_abort(e)   # 熔断必须上抛，不能被当成"保留全部行"
         print(f"  [WARNING] 数值类指标筛选 LLM 调用失败，保留全部数值类行: {e}")
 
 
@@ -324,6 +334,7 @@ def rewrite_datetime_fields(rows: list[FieldToMap]) -> None:
             print(msg)
             append_module_log("standard_mapping", msg + "\n")
     except Exception as e:
+        raise_if_abort(e)   # 熔断必须上抛，不能被当成"全部回退原值"
         print(f"  [WARNING] 日期时间字段名改写 LLM 调用失败，全部使用原始字段名: {e}")
 
 
@@ -373,6 +384,8 @@ def load_and_fetch_node(state: MappingGraphState) -> dict:
     # 向量检索 + 字典回填获取备选标准（连续不可重试错误熔断）
     consecutive_config_errors = 0
     for row in rows:
+        if row.get("is_indicator"):
+            continue
         try:
             row["candidates"] = fetch_candidates_preprocessed(
                 row["rewritten_field_name"], row["rewritten_business_meaning"], row["field_type"], row["index"]
@@ -435,6 +448,10 @@ def check_domain_node(state: MappingGraphState) -> dict:
         field_type = row["field_type"]
         data_example = row["data_example"]
         candidates = row["candidates"]
+
+        if row.get("is_indicator"):
+            row["domain_check_details"] = "指标类字段，另行处理，跳过域类型冲突检测"
+            continue
 
         if field_type == "标志类":
             row["domain_check_details"] = "标志类字段，域类型恒定通过"
@@ -499,6 +516,8 @@ def select_standard_node(state: MappingGraphState) -> dict:
         direct_new_count = 0
 
         for row in chunk:
+            if row.get("is_indicator"):
+                continue
             if row.get("candidate_fetch_error"):
                 # 候选检索失败，标记需人工复核
                 row["mapping_result"] = "候选检索失败，需人工复核"
@@ -567,7 +586,7 @@ def select_standard_node(state: MappingGraphState) -> dict:
         # 每完成一组即增量写盘（首组新建文件，后续组追加填充）
         write_excel(
             state["output_file"],
-            rows,
+            chunk,
             state["input_file"],
             include_candidates=include_candidates,
             append=chunk_start > 0,

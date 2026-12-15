@@ -54,7 +54,7 @@ BASE_URL = os.getenv("BASE_URL", "https://ark.cn-beijing.volces.com/api/plan/v3"
 
 # 模型名称
 
-LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-v4-flash")
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-v4.1-flash")
 
 
 
@@ -78,9 +78,60 @@ WRITE_INTERVAL_ROWS = int(os.getenv('WRITE_INTERVAL_ROWS', '100'))
 
 
 
-# LLM 调用失败时的最大重试次数
+# ============================================================
+# LLM 重试与超时（按错误类型分别设定，见 common/llm_client.py）
+# ============================================================
 
-MAX_RETRIES = 5
+# 单次请求的读超时（秒）。实测成功调用最长约 157 秒，故留 2 倍余量。
+# 该值只限制"等模型返回"的时间，不代表总耗时上限。
+LLM_REQUEST_TIMEOUT = int(os.getenv('LLM_REQUEST_TIMEOUT', '300'))
+
+# 建连超时（秒）。连接层问题应快速失败，不应陪着等读超时。
+LLM_CONNECT_TIMEOUT = int(os.getenv('LLM_CONNECT_TIMEOUT', '15'))
+
+# 未分类错误的默认重试次数（兜底，正常不会用到）
+MAX_RETRIES = int(os.getenv('LLM_MAX_RETRIES', '5'))
+
+# 超时 / 连接中断类
+LLM_TIMEOUT_RETRIES = int(os.getenv('LLM_TIMEOUT_RETRIES', '3'))
+
+# 结构化输出格式抖动（function call 未触发、Schema 解析失败）—— 1 秒快重试
+LLM_FORMAT_RETRIES = int(os.getenv('LLM_FORMAT_RETRIES', '5'))
+
+# 限流（429）—— 需要冷却，退避比超时更长
+LLM_RATELIMIT_RETRIES = int(os.getenv('LLM_RATELIMIT_RETRIES', '3'))
+
+
+# ============================================================
+# LLM 批次容错（见 common/llm_batch.py）
+# ============================================================
+
+# 整批失败后的补跑轮数（0 = 不补跑）
+BATCH_RETRY_ROUNDS = int(os.getenv('BATCH_RETRY_ROUNDS', '1'))
+
+# 批次成功但少返回若干行时，批内补跑的最大轮数
+MISSING_ROWS_RETRY_ROUNDS = int(os.getenv('MISSING_ROWS_RETRY_ROUNDS', '2'))
+
+# 批内补跑后仍缺失的行，逐行补跑的最大轮数（0 = 关闭；只在漏行后触发，避免额外请求）
+MISSING_ROW_SINGLE_RETRY_ROUNDS = int(os.getenv('MISSING_ROW_SINGLE_RETRY_ROUNDS', '1'))
+
+# 熔断：连续多少个批次失败即判定 LLM 不可用（抓"整个端点挂掉"）
+BATCH_ABORT_CONSECUTIVE = int(os.getenv('BATCH_ABORT_CONSECUTIVE', '5'))
+
+# 熔断：失败批次占比阈值（抓"间歇性大面积失败"）
+BATCH_ABORT_RATIO = float(os.getenv('BATCH_ABORT_RATIO', '0.5'))
+
+# 熔断：启用占比判据前至少已执行多少批（样本量下限，避免小样本误判）
+BATCH_ABORT_MIN_SAMPLES = int(os.getenv('BATCH_ABORT_MIN_SAMPLES', '20'))
+
+# 熔断：连续多少个批次空返回即判定模型输出系统性异常（抓"返回成功但 results 为空"）
+BATCH_EMPTY_ABORT_CONSECUTIVE = int(os.getenv('BATCH_EMPTY_ABORT_CONSECUTIVE', '2'))
+
+# 熔断：空返回批次占比阈值（抓"间歇性空返回"）
+BATCH_EMPTY_ABORT_RATIO = float(os.getenv('BATCH_EMPTY_ABORT_RATIO', '0.5'))
+
+# 熔断：启用空返回占比判据前至少已执行多少批
+BATCH_EMPTY_ABORT_MIN_SAMPLES = int(os.getenv('BATCH_EMPTY_ABORT_MIN_SAMPLES', '3'))
 
 
 

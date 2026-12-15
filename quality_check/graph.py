@@ -7,9 +7,10 @@
   START -> load_excel -> check_rules -> normalize_enum -> check_enum_type_consistency -> check_semantic -> combine_results -> soft_check -> write_excel -> END
 
 normalize_enum 与 check_enum_type_consistency 串行执行，各自写入独立的状态字段，
-check_semantic 在其后仅对前三步通过的记录执行业务含义检查（输入附枚举值辅助理解字段语义），
+check_semantic 在其后对业务定义非空的记录执行业务含义检查（不依赖前面检查结果，输入附枚举值辅助理解字段语义），
 combine_results 作为 barrier 节点汇总，
-soft_check 在汇总后执行软性检查（字段所属类型/枚举值数量与语义/日期时间粒度/数据示例语义，
+soft_check 在汇总后执行软性检查（关键数据项/字段所属类型/枚举值数量/枚举码值重复/
+枚举值反义词/数据示例语义，
 不影响检查结果列）。
 """
 

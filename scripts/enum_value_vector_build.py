@@ -30,9 +30,7 @@ from config import (
 from common.vector_store import (
     get_client,
     drop_collection,
-    embed_texts,
-    get_embedder,
-    with_retry,
+    insert_with_embeddings,
 )
 from enum_standard_mapping.enum_store import parse_valid_enum_pairs
 
@@ -87,29 +85,15 @@ def load_enum_items(limit=None):
 
 
 def build_records(items):
-    """将枚举值项展开为 Milvus 记录（码值去重后向量化）。
+    """将枚举值项展开为 Milvus 记录（仅标量字段，向量由建库流水线填充）。
 
     记录结构：
       item_id: 枚举代码编号
       code: 码
       value_text: 码值文本
-      value_dense: 向量
+      value_dense: 向量（insert_with_embeddings 分批流水线填充）
     """
     records = []
-    # 收集待向量化文本（去重）
-    text_set = {}
-    for item in items:
-        for code, value in item["pairs"]:
-            if not value:
-                continue
-            text_set[value] = None
-
-    texts = list(text_set.keys())
-    print(f"待向量化文本: {len(texts)} 条（去重后）")
-    get_embedder()  # 预加载模型
-    embeddings = embed_texts(texts, is_query=False)
-    vec_map = dict(zip(texts, embeddings))
-
     for item in items:
         for code, value in item["pairs"]:
             if not value:
@@ -118,7 +102,6 @@ def build_records(items):
                 "item_id": item["item_id"],
                 "code": code,
                 "value_text": value,
-                "value_dense": vec_map[value],
             })
 
     print(f"Milvus 记录总数: {len(records)} 条")
@@ -175,33 +158,36 @@ def main():
     items = load_enum_items(limit=args.limit)
     records = build_records(items)
 
-    if args.dry_run:
-        print("dry-run 模式，不写入 Milvus")
-        return
-
     client = get_client()
+
+    if args.dry_run:
+        print("dry-run 模式，仅向量化，不写入 Milvus")
+        insert_with_embeddings(
+            client,
+            records,
+            collection_name=ENUM_VALUE_COLLECTION,
+            embed_fields=[("value_text", "value_dense")],
+            write=False,
+            dedupe=True,
+        )
+        return
 
     if args.rebuild:
         drop_collection(client, ENUM_VALUE_COLLECTION)
 
     create_enum_collection(client)
 
-    # 批量写入
-    batch_size = 500
-    total = len(records)
-    for i in range(0, total, batch_size):
-        batch = records[i : i + batch_size]
+    # 分批流水线写入：批内按码值文本去重后向量化，峰值内存与全量条数无关
+    total = insert_with_embeddings(
+        client,
+        records,
+        collection_name=ENUM_VALUE_COLLECTION,
+        embed_fields=[("value_text", "value_dense")],
+        write_mode="insert",
+        dedupe=True,
+    )
 
-        @with_retry
-        def _insert():
-            client.insert(collection_name=ENUM_VALUE_COLLECTION, data=batch)
-
-        _insert()
-        done = min(i + batch_size, total)
-        print(f"写入进度: {done}/{total}")
-
-    # 稠密索引无需 load 前置 flush，但为首次检索预热
-    client.flush(ENUM_VALUE_COLLECTION)
+    # 写入与 flush 由 insert_with_embeddings 统一完成（milvus-lite 依赖 flush 落盘）
     print(f"完成，共写入 {total} 条")
 
 

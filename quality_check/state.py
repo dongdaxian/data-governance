@@ -31,7 +31,7 @@ class RowData(TypedDict):
     flag_issues: list[str]    # 类型申报互斥问题（代码枚举类应为标志类 / 标志类应为代码枚举类）
 
     # combine_results 节点产出
-    check_result: str         # "通过" / "不通过"
+    check_result: str         # "通过" / "不通过"（LLM 熔断行判不通过，说明写明"请重跑"）
     fail_reason: str          # 不通过原因汇总
 
     # soft_check 节点产出
@@ -44,9 +44,13 @@ class GraphState(TypedDict):
     input_file: str
     output_file: str
     semantic_results: list[dict]
+    semantic_sent_indices: list[int]   # 业务含义检查实际送检的行号（汇总时对账用）
     enum_results: list[dict]
     data_example_results: list[dict]
     soft_check_results: list[dict]
+    # LLM 熔断原因：非空表示本次运行未跑完，已完成部分照常汇总落盘，
+    # 缺少 LLM 依据的行按不通过落盘并在说明中写明"请重跑"，入口据此以非 0 退出码结束。
+    abort_reason: str
 
 
 # ============================================================

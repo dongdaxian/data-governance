@@ -3,9 +3,10 @@
 
 流程：
   1. 读取全量字典_最终.xlsx，筛选非代码枚举类，按字段所属类型分组
-  2. bge-large-zh-v1.5 向量化（字段中文名 + 业务定义）
-  3. 按类型写入对应的 Milvus 集合（dict_encode/text/number/datetime/flag）
-  4. 检索验证
+  2. 分批流水线：bge-large-zh-v1.5 向量化（字段中文名 + 业务定义）并逐批写入
+     对应的 Milvus 集合（dict_encode/text/number/datetime/flag），
+     向量峰值内存与全量条数无关
+  3. 检索验证
 
 用法：
   # 测试模式（仅处理 10 条/类型）
@@ -24,7 +25,6 @@
 import argparse
 import os
 import sys
-import time
 
 # 确保项目根目录在 path 中
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,8 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.vector_store import (
     get_client,
     create_collection,
-    embed_texts,
-    insert_standards,
+    insert_with_embeddings,
     search,
     ensure_loaded,
     drop_collection,
@@ -99,28 +98,6 @@ def load_records(dict_path, limit=None):
     return grouped
 
 
-def build_vectors(records):
-    """向量化并组装 Milvus 记录（填充 name_dense, meaning_dense）。"""
-    names = [r["name_text"] for r in records]
-    meanings = [r["meaning_text"] for r in records]
-
-    print(f"  向量化字段中文名 ({len(names)} 条)...")
-    t0 = time.time()
-    name_vecs = embed_texts(names, is_query=False)
-    print(f"    完成，耗时 {time.time() - t0:.1f}s")
-
-    print(f"  向量化业务定义 ({len(meanings)} 条)...")
-    t0 = time.time()
-    meaning_vecs = embed_texts(meanings, is_query=False)
-    print(f"    完成，耗时 {time.time() - t0:.1f}s")
-
-    for i, r in enumerate(records):
-        r["name_dense"] = name_vecs[i]
-        r["meaning_dense"] = meaning_vecs[i]
-
-    return records
-
-
 def _print_results(results):
     """格式化打印检索结果。"""
     for r in results:
@@ -173,18 +150,26 @@ def main():
         print(f"处理 [{ftype}] -> collection: {collection_name} ({len(records)} 条)")
         print(f"{'=' * 50}")
 
-        # 2. 向量化
-        records = build_vectors(records)
+        # 2+3. 分批流水线：向量化 -> 写入（--dry-run 仅向量化，不写入不建集合）
+        if args.dry_run:
+            print("  --dry-run 模式，仅向量化，不写入 Milvus")
+        else:
+            create_collection(client, collection_name=collection_name)
+            print(f"  写入 Milvus...")
+        insert_with_embeddings(
+            client,
+            records,
+            collection_name=collection_name,
+            embed_fields=[
+                ("name_text", "name_dense"),
+                ("meaning_text", "meaning_dense"),
+            ],
+            write=not args.dry_run,
+        )
 
         if args.dry_run:
-            print("  --dry-run 模式，跳过写入 Milvus")
             total_processed += len(records)
             continue
-
-        # 3. 写入 Milvus
-        create_collection(client, collection_name=collection_name)
-        print(f"  写入 Milvus...")
-        insert_standards(client, records, collection_name=collection_name)
 
         # 4. 检索验证
         print(f"  --- 检索验证 ---")

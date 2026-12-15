@@ -13,7 +13,7 @@
   check_enum_type_consistency -- 类型与枚举值一致性检查：代码枚举类码值为"是/否"判为应申报标志类；
                                 标志类枚举值超过两项判为应申报代码枚举类
     |
-  check_semantic    -- LLM 检查业务含义：仅检查前三步通过的行，输入附枚举值
+  check_semantic    -- LLM 检查业务含义：业务定义非空即送检（不依赖前面的检查结果），输入附枚举值
     |
   combine_results -- 汇总所有检查结果，判定通过/不通过
     |
@@ -40,31 +40,29 @@ from quality_check.constants import (
     DOMAIN_WHITELIST,
     KEY_ITEM_RULES,
     ENUM_VALUE_PLACEHOLDERS,
+    REQUIRED_FIELDS,
+    PLACEHOLDER_BY_FIELD,
+    TABLE_NAME_PLACEHOLDERS,
 )
-from common.domain_rules import parse_domain_type, check_data_example, RE_CHINESE
-from common.llm_client import build_row_result_map
+from common.domain_rules import (
+    parse_domain_type,
+    check_data_example,
+    is_placeholder_example,
+    RE_CHINESE,
+)
+from common.llm_client import append_module_log, build_row_result_map
+from common.llm_batch import raise_if_abort
 
 
 # ============================================================
-# 业务含义检查过滤条件（check_semantic / combine_results 共用）
+# 业务含义检查的送检条件（check_semantic 使用；汇总节点不再复用）
 # ============================================================
-
-def _enum_ok(row: RowData, enum_map: dict) -> bool:
-    """该行枚举规范化是否通过：无枚举值视为通过；有枚举值要求 LLM 结果存在且 has_codes=True。"""
-    if not row["enum_values"]:
-        return True
-    er = enum_map.get(row["index"])
-    return er is not None and er["has_codes"]
-
-
-def _should_check_semantic(row: RowData, enum_map: dict) -> bool:
-    """业务含义检查的过滤条件：业务定义非空 + 规则通过 + 类型/枚举一致性通过 + 枚举规范化通过。"""
-    return (
-        bool(row["business_meaning"])
-        and row["rule_passed"]
-        and not row["flag_issues"]
-        and _enum_ok(row, enum_map)
-    )
+#
+# 送检条件只有一个：业务定义非空。
+# 规则 / 类型互斥 / 枚举规范化的结果不参与门控——它们与本检查的判据无关，
+# 且把上游失败当作跳过理由，会让申请单必须多轮往返才能拿到语义反馈。
+# 「结果没回来」的对账改由 check_semantic_node 记录的送检清单
+# （semantic_sent_indices）完成，汇总节点不再重新推导条件。
 
 
 # ============================================================
@@ -82,12 +80,28 @@ def load_excel_node(state: GraphState) -> dict:
 # 节点 2: 规则检查
 # ============================================================
 
+def _is_invalid_fill(key: str, value: str) -> bool:
+    """该字段填写的是否为占位符或无效文本（视同未填写，但单列"信息无效"）。"""
+    if key == "data_example":
+        return is_placeholder_example(value)
+    return value.casefold() in PLACEHOLDER_BY_FIELD.get(key, ())
+
+
+def _has_table_scope(row: RowData) -> bool:
+    """该行是否具备可比对的表归属：表名与字段名都有值，且表名不是占位符。"""
+    return bool(
+        row["table_name"]
+        and row["field_name"]
+        and row["table_name"].strip() not in TABLE_NAME_PLACEHOLDERS
+    )
+
+
 def check_rules_node(state: GraphState) -> dict:
     """规则检查：非空 + 中文名含中文字符 + 类型合法 + 枚举三元一致性 + 域类型匹配 + 数据示例 + 重复。
 
     检查间逻辑依赖：
-      非空 -> 类型合法 -> 枚举三元一致性 / 域类型匹配 -> 数据示例
-      重复 在所有行检查完后批量执行
+      必填（含占位符归一） -> 类型合法 -> 枚举三元一致性 / 域类型匹配 -> 数据示例
+      重复 在所有行检查完后批量执行，表名为占位符的行不参与
 
     枚举三元一致性：字段所属类型决定「是否枚举」与「枚举值」的唯一合法形态
       （代码枚举类/标志类：必须为"是"且有枚举值；其余四类：必须为"否"且无枚举值），
@@ -96,40 +110,30 @@ def check_rules_node(state: GraphState) -> dict:
     print("\n=== 步骤 2/6: 规则检查（非空+中文名+类型+枚举三元+域类型+数据示例+重复）===")
     rows = state["rows"]
 
-    # --- 预处理 ---
-    # ① 内容仅为"无"的字段视为未填写，替换为空（中文表名除外）
-    # ② 枚举值列中表示"无"的符号占位符（- / — 等）同样视为未填写
-    #    ② 只作用于枚举值列：其余字段允许出现这类符号（如数据示例、域类型的长度写法）
-
-    data_fields = (
-        "field_name", "field_type", "domain_type",
-        "data_example", "is_enum", "business_meaning", "enum_values",
-    )
-    for row in rows:
-        for f in data_fields:
-            if row[f] == "无":
-                row[f] = ""
-        if row["enum_values"] in ENUM_VALUE_PLACEHOLDERS:
-            row["enum_values"] = ""
-
     # --- 第一阶段：逐行规则检查 ---
 
     for row in rows:
         issues = []
 
-        # 必填字段非空
-        required = {
-            "中文表名": row["table_name"],
-            "中文字段名": row["field_name"],
-            "域类型": row["domain_type"],
-            "数据示例": row["data_example"],
-            "字段所属类型": row["field_type"],
-            "是否枚举": row["is_enum"],
-            "业务定义": row["business_meaning"],
-        }
-        empty_fields = [name for name, val in required.items() if not val or not str(val).strip()]
+        # 必填字段：一次遍历同时判定"为空"与"填写了占位符/无效文本"。
+        # 归一化与必填判定合并于此，是因为置空后无法再区分"没填"和"填了无"，
+        # 而两者在说明列中的文案不同。
+        empty_fields, invalid_fields = [], []
+        for key, label in REQUIRED_FIELDS:
+            value = str(row[key] or "").strip()
+            if not value:
+                empty_fields.append(label)
+            elif _is_invalid_fill(key, value):
+                invalid_fields.append(label)
+                row[key] = ""          # 视为未填写，后续检查按空跳过
         if empty_fields:
             issues.append(f"必填字段为空: {', '.join(empty_fields)}")
+        if invalid_fields:
+            issues.append(f"必填字段信息无效: {', '.join(invalid_fields)}")
+
+        # 枚举值占位符：只置空，不构成不通过（枚举值本身不是必填项）
+        if row["enum_values"].strip() in ENUM_VALUE_PLACEHOLDERS:
+            row["enum_values"] = ""
 
         # 字段中文名必须包含至少一个中文字符
         if row["field_name"] and not RE_CHINESE.search(str(row["field_name"]).strip()):
@@ -206,9 +210,10 @@ def check_rules_node(state: GraphState) -> dict:
         row["rule_passed"] = len(issues) == 0
 
     # --- 第二阶段：批量检查重复字段名 ---
+    # 表名为占位符时不参与比对：拿"无"当表名去比字段重名没有意义。
     seen = {}  # (table_name, field_name) -> list index in rows
     for list_idx, row in enumerate(rows):
-        if not row["table_name"] or not row["field_name"]:
+        if not _has_table_scope(row):
             continue
         key = (row["table_name"].strip(), row["field_name"].strip())
         if key in seen:
@@ -231,23 +236,28 @@ def check_rules_node(state: GraphState) -> dict:
 
 
 # ============================================================
-# LLM 业务含义检查（仅检查前三步通过的行）
+# LLM 业务含义检查（业务定义非空即送检）
 # ============================================================
 
 def check_semantic_node(state: GraphState) -> dict:
     """调用 LLM 批量检查业务含义是否有效。
 
-    仅检查规则/类型一致性/枚举规范化都通过的行（_should_check_semantic），
+    送检条件只有「业务定义非空」，不依赖规则/类型互斥/枚举规范化的结果；
     输入附枚举值（规范化结果优先，回退原始输入）辅助模型理解字段语义；
-    中文表名仅在 LLM 输入层拼接到业务含义前，不修改原始数据和输出 Excel。
+    中文表名仅在 LLM 输入层拼接到业务含义前（表名为占位符时不拼接），
+    不修改原始数据和输出 Excel。
+    送检行号写入 semantic_sent_indices，供汇总节点对账（区分「没送」与「送了没回」）。
     """
     print("\n=== 步骤 5/6: LLM 业务含义检查 ===")
+    if state.get("abort_reason"):
+        print(f"  [跳过] 本轮已熔断，不再调用模型：{state['abort_reason']}")
+        return {"semantic_results": [], "semantic_sent_indices": []}
     rows = state["rows"]
     enum_map, _ = build_row_result_map(state.get("enum_results", []))
 
     rows_to_check = []
     for r in rows:
-        if not _should_check_semantic(r, enum_map):
+        if not r["business_meaning"]:
             continue
         er = enum_map.get(r["index"])
         enum_value = ""
@@ -255,32 +265,54 @@ def check_semantic_node(state: GraphState) -> dict:
             enum_value = er["normalized"]
         elif r["enum_values"]:
             enum_value = r["enum_values"]
+        table_name = r["table_name"].strip()
+        # 表名为占位符时不拼接：它不构成有效业务上下文，拼接反而干扰语义判断。
         business_meaning_for_llm = (
-            f"来自表“{r['table_name']}”。{r['business_meaning']}"
-            if r["table_name"]
+            f"来自表“{table_name}”。{r['business_meaning']}"
+            if table_name and table_name not in TABLE_NAME_PLACEHOLDERS
             else r["business_meaning"]
         )
         rows_to_check.append({
             "row_index": r["index"],
-            "字段中文名": r["field_name"],
+            "中文字段名": r["field_name"],
             "业务含义": business_meaning_for_llm,
             "枚举值": enum_value,
         })
 
+    sent_indices = [r["row_index"] for r in rows_to_check]
+
     if not rows_to_check:
-        print("  没有需要检查的行（前三步均通过的业务定义非空行）")
-        return {"semantic_results": []}
+        print("  没有需要检查的行（业务定义全部为空）")
+        return {"semantic_results": [], "semantic_sent_indices": []}
 
     print(f"  共 {len(rows_to_check)} 行需要检查业务含义")
+    abort: dict = {}
     try:
         llm = get_llm()
-        results = check_business_meaning(llm, rows_to_check)
+        results = check_business_meaning(llm, rows_to_check, abort=abort)
+        for item in results:
+            append_module_log(
+                "quality_check",
+                f"  行 {item['row_index']} 业务定义判定: "
+                f"{'有效' if item['is_meaningful'] else '无效'} | "
+                f"推理: {item['reasoning']}\n",
+            )
+        if abort:
+            print(f"  [ERROR] 业务含义检查熔断：{abort['reason']}")
+            print(f"  已完成 {len(results)} 行，其余行在汇总阶段判不通过（LLM 中断，请重跑）")
+            return {
+                "semantic_results": results,
+                "semantic_sent_indices": sent_indices,
+                "abort_reason": abort["reason"],
+            }
         print(f"  业务含义检查完成，共 {len(results)} 条结果")
-        return {"semantic_results": results}
+        return {"semantic_results": results, "semantic_sent_indices": sent_indices}
     except Exception as e:
+        raise_if_abort(e)   # 未被降级捕获的熔断异常仍需上抛
         print(f"  [WARNING] LLM 业务含义检查失败: {e}")
-        print(f"  跳过语义检查，仅输出规则检查结果")
-        return {"semantic_results": []}
+        print("  跳过语义检查，其余检查结果照常输出（相关行按未返回提示）")
+        # 已送检但整体失败：仍记录送检清单，汇总时按「未返回」提示而非静默通过
+        return {"semantic_results": [], "semantic_sent_indices": sent_indices}
 
 
 # ============================================================
@@ -293,6 +325,9 @@ def normalize_enum_node(state: GraphState) -> dict:
     仅跳过枚举值为空的行，与规则检查结果互不影响。
     """
     print("\n=== 步骤 3a/6: LLM 枚举值规范化 ===")
+    if state.get("abort_reason"):
+        print(f"  [跳过] 本轮已熔断，不再调用模型：{state['abort_reason']}")
+        return {"enum_results": []}
     rows = state["rows"]
 
     rows_with_enum = [
@@ -309,14 +344,20 @@ def normalize_enum_node(state: GraphState) -> dict:
         return {"enum_results": []}
 
     print(f"  共 {len(rows_with_enum)} 行有枚举值需要处理")
+    abort: dict = {}
     try:
         llm = get_llm()
-        results = normalize_enum_values(llm, rows_with_enum)
+        results = normalize_enum_values(llm, rows_with_enum, abort=abort)
+        if abort:
+            print(f"  [ERROR] 枚举值规范化熔断：{abort['reason']}")
+            print(f"  已完成 {len(results)} 行，其余行在汇总阶段判不通过（LLM 中断，请重跑）")
+            return {"enum_results": results, "abort_reason": abort["reason"]}
         print(f"  枚举值规范化完成，共 {len(results)} 条结果")
         return {"enum_results": results}
     except Exception as e:
+        raise_if_abort(e)   # 未被降级捕获的熔断异常仍需上抛
         print(f"  [WARNING] LLM 枚举值规范化失败: {e}")
-        print(f"  跳过枚举值规范化，仅输出规则检查结果")
+        print("  跳过枚举值规范化，仅输出规则检查结果")
         return {"enum_results": []}
 
 
@@ -389,10 +430,32 @@ def check_enum_type_consistency_node(state: GraphState) -> dict:
 # 节点 5: 汇总检查结果
 # ============================================================
 
+def _abort_route(reason: str) -> str:
+    """从熔断信息里取出发生熔断的检查名（形如 "[业务含义检查] ..."）。"""
+    start = reason.find("[")
+    end = reason.find("]", start + 1)
+    return reason[start + 1:end] if start >= 0 and end > start else ""
+
+
+def _missing_llm_evidence(row: RowData, idx: int, semantic_map: dict, enum_map: dict) -> bool:
+    """该行是否缺少必需的 LLM 结论（有业务定义要语义检查、有枚举值要规范化）。"""
+    if row["business_meaning"] and idx not in semantic_map:
+        return True
+    if row["enum_values"] and idx not in enum_map:
+        return True
+    return False
+
+
 def combine_results_node(state: GraphState) -> dict:
-    """汇总规则检查、业务含义检查、类型一致性检查、枚举规范化的结果，判定通过/不通过。"""
+    """汇总规则检查、业务含义检查、类型一致性检查、枚举规范化的结果，判定通过/不通过。
+
+    业务含义检查的结果按「送检清单」对账：清单内有结果则采信；清单内无结果视为模型漏返回；
+    不在清单内（业务定义为空）不提示。模型重复返回/漏返回属过程性提醒，仅在该行
+    没有其他失败原因时写入说明。
+    """
     print("\n=== 步骤 6/7: 汇总检查结果 ===")
     rows = state["rows"]
+    abort_reason = state.get("abort_reason", "")
 
     semantic_map, duplicate_semantic_indices = build_row_result_map(
         state.get("semantic_results", [])
@@ -400,10 +463,14 @@ def combine_results_node(state: GraphState) -> dict:
     enum_map, duplicate_enum_indices = build_row_result_map(
         state.get("enum_results", [])
     )
+    sent_indices = set(state.get("semantic_sent_indices", []))
 
     for row in rows:
         idx = row["index"]
         reasons = []
+        # 过程性提醒（模型重复返回/漏返回）：先收集，只有该行没有任何其他失败原因时才补记，
+        # 避免模型整体异常时全表刷屏、掩盖真正的格式问题
+        pending_notes = []
 
         # 规则检查问题
         if row["rule_issues"]:
@@ -413,29 +480,37 @@ def combine_results_node(state: GraphState) -> dict:
         if row["flag_issues"]:
             reasons.extend(row["flag_issues"])
 
-        # 业务含义检查结果
+        # 业务含义检查结果（说明列写结论前缀 + 完整推理）
         if idx in duplicate_semantic_indices:
-            reasons.append("LLM返回重复结果，业务含义检查需人工复核")
+            pending_notes.append("LLM返回重复结果，业务含义检查需人工复核")
         elif idx in semantic_map:
             sr = semantic_map[idx]
             row["is_meaningful"] = sr["is_meaningful"]
             row["meaning_reason"] = sr["reasoning"]
             if not sr["is_meaningful"]:
-                reasons.append(row["meaning_reason"])
+                reasons.append(f"业务定义不清晰。{row['meaning_reason']}")
+        elif idx in sent_indices:
+            # 已送检但 LLM 未返回该行结果
+            row["is_meaningful"] = True
+            row["meaning_reason"] = ""
+            pending_notes.append("LLM未返回该行结果，业务含义检查需人工复核")
         else:
-            # 未被 LLM 检查的行
-            if not row["business_meaning"]:
-                row["is_meaningful"] = True
-                row["meaning_reason"] = ""
-            elif _should_check_semantic(row, enum_map):
-                # 应被语义检查但 LLM 未返回该行结果
-                row["is_meaningful"] = True
-                row["meaning_reason"] = "LLM未返回该行结果"
-                reasons.append("LLM未返回该行结果，业务含义检查需人工复核")
-            else:
-                # 因硬性问题被预期跳过语义检查，不追加提示
-                row["is_meaningful"] = True
-                row["meaning_reason"] = ""
+            # 业务定义为空，未送检
+            row["is_meaningful"] = True
+            row["meaning_reason"] = ""
+
+        # LLM 熔断：该行缺少必需的 LLM 依据时判不通过，说明写明是系统中断而非数据问题。
+        # 结果列只有"通过/不通过"两种取值，"没算完"由说明和进程退出码区分。
+        # 放在"缺结果"提示之前，否则会被当成过程性异常记成普通不通过原因。
+        if not reasons and abort_reason and _missing_llm_evidence(
+            row, idx, semantic_map, enum_map
+        ):
+            route = _abort_route(abort_reason)
+            row["check_result"] = "不通过"
+            row["fail_reason"] = (
+                f"LLM 中断（{route}），本行未完成检查（非数据问题），请重跑"
+            )
+            continue
 
         # 枚举值规范化结果
         if idx in duplicate_enum_indices:
@@ -450,6 +525,10 @@ def combine_results_node(state: GraphState) -> dict:
         elif row["enum_values"]:
             reasons.append("LLM未返回该行枚举值规范化结果，需人工复核")
 
+        # 过程性提醒仅在该行没有其他失败原因时补记
+        if not reasons:
+            reasons.extend(pending_notes)
+
         # 判定最终结果
         if reasons:
             row["check_result"] = "不通过"
@@ -459,7 +538,8 @@ def combine_results_node(state: GraphState) -> dict:
             row["fail_reason"] = ""
 
     passed = sum(1 for r in rows if r["check_result"] == "通过")
-    print(f"  检查结果: 通过 {passed} 行，不通过 {len(rows) - passed} 行")
+    failed = len(rows) - passed
+    print(f"  检查结果: 通过 {passed} 行，不通过 {failed} 行")
     return {"rows": rows}
 
 
@@ -477,6 +557,9 @@ def soft_check_node(state: GraphState) -> dict:
     结果写入"辅助提示"列，不影响"检查结果"列判定。
     """
     print("\n=== 软性检查（字段所属类型 + 枚举值 + 数据示例）===")
+    if state.get("abort_reason"):
+        print(f"  [跳过] 本轮已熔断，不再调用模型：{state['abort_reason']}")
+        return {}
     rows = state["rows"]
     rows = [r for r in rows if r["check_result"] == "通过"]
 
@@ -486,6 +569,7 @@ def soft_check_node(state: GraphState) -> dict:
             "中文字段名": r["field_name"],
             "业务定义": r["business_meaning"],
             "字段所属类型": r["field_type"],
+            "数据示例": r["data_example"],
         }
         for r in rows
         if r["field_type"] not in ("代码枚举类", "标志类")
@@ -503,7 +587,7 @@ def soft_check_node(state: GraphState) -> dict:
             continue
         antonym_rows.append({
             "row_index": r["index"],
-            "字段中文名": r["field_name"],
+            "中文字段名": r["field_name"],
             "词语1": values[0],
             "词语2": values[1],
         })
@@ -511,7 +595,7 @@ def soft_check_node(state: GraphState) -> dict:
     example_rows = [
         {
             "row_index": r["index"],
-            "字段中文名": r["field_name"],
+            "中文字段名": r["field_name"],
             "业务定义": r["business_meaning"],
             "字段所属类型": r["field_type"],
             "数据示例": r["data_example"],
@@ -529,41 +613,46 @@ def soft_check_node(state: GraphState) -> dict:
     antonym_sent_indices = {r["row_index"] for r in antonym_rows}
     example_sent_indices = {r["row_index"] for r in example_rows}
 
+    abort: dict = {}
+
     type_results: list[dict] = []
     type_result_map: dict[int, dict] = {}
     duplicate_type_indices: set[int] = set()
     type_error = ""
-    if rows_to_check:
+    if rows_to_check and not abort:
         try:
-            type_results = check_field_types(get_llm(), rows_to_check)
+            type_results = check_field_types(get_llm(), rows_to_check, abort=abort)
             type_result_map, duplicate_type_indices = build_row_result_map(type_results)
         except Exception as exc:
+            raise_if_abort(exc)
             type_error = str(exc)
 
     antonym_results: list[dict] = []
     antonym_result_map: dict[int, dict] = {}
     duplicate_antonym_indices: set[int] = set()
     antonym_error = ""
-    if antonym_rows:
+    if antonym_rows and not abort:
         try:
-            antonym_results = check_enum_antonyms(get_llm(), antonym_rows)
+            antonym_results = check_enum_antonyms(get_llm(), antonym_rows, abort=abort)
             antonym_result_map, duplicate_antonym_indices = build_row_result_map(
                 antonym_results
             )
         except Exception as exc:
+            raise_if_abort(exc)
             antonym_error = str(exc)
 
     example_results: list[dict] = []
     example_result_map: dict[int, dict] = {}
     duplicate_example_indices: set[int] = set()
     example_error = ""
-    if example_rows:
+    if example_rows and not abort:
         try:
-            example_results = check_data_examples(get_llm(), example_rows)
+            example_results = check_data_examples(get_llm(), example_rows, abort=abort)
             example_result_map, duplicate_example_indices = build_row_result_map(
                 example_results
             )
         except Exception as exc:
+            raise_if_abort(exc)
             example_error = str(exc)
 
     for row in rows:
@@ -638,10 +727,14 @@ def soft_check_node(state: GraphState) -> dict:
         f"枚举值反义词 {len(antonym_results)} 条结果，"
         f"数据示例语义 {len(example_results)} 条结果"
     )
-    return {
+    result = {
         "soft_check_results": type_results,
         "data_example_results": example_results,
     }
+    if abort:
+        print(f"  [ERROR] 软性检查熔断：{abort['reason']}（检查结果不受影响，辅助提示可能不全）")
+        result["abort_reason"] = abort["reason"]
+    return result
 
 def _enum_item_count(enum_values) -> int:
     """统计枚举值拆分的项数（规范化格式以分号分隔）。"""

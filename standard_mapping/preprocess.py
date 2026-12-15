@@ -13,7 +13,7 @@ JSON 缺失或格式错误时回退为空表（即不做扩展）。
 import json
 import os
 
-from common.domain_rules import check_data_example, INVALID_EXAMPLE_PLACEHOLDERS
+from common.domain_rules import check_data_example, is_placeholder_example
 
 # 近义词表配置文件路径（与模块同目录）
 _SYNONYMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "synonyms.json")
@@ -88,7 +88,7 @@ def detect_datetime_domain(data_example: str) -> str | None:
     （三者对合法示例天然互斥，不会同时命中）。
     """
     example = str(data_example or "").strip()
-    if not example or example in INVALID_EXAMPLE_PLACEHOLDERS:
+    if not example or is_placeholder_example(example):
         return None
     for domain_type, suffix in (("DATE", "日期"), ("TIME", "时间"), ("DATETIME", "时间戳")):
         ok, _ = check_data_example(domain_type, example)

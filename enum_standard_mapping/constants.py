@@ -37,10 +37,10 @@ ALL_RESULTS = [
 # ============================================================
 
 INPUT_COLUMNS = {
-    "field_name": ["中文字段名(必填)"],
-    "field_type": ["字段所属类型(必填)"],
-    "business_meaning": ["业务定义(必填)"],
-    "enum_values": [ENUM_VALUE_COLUMN],
+    "field_name": "中文字段名(必填)",
+    "field_type": "字段所属类型(必填)",
+    "business_meaning": "业务定义(必填)",
+    "enum_values": ENUM_VALUE_COLUMN,
 }
 
 # ============================================================
